@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title>Hypnotic Spiral</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+html,body{width:100%;height:100%;overflow:hidden;background:#0a0015;touch-action:none;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+canvas{display:block;width:100%;height:100%}
+#ui{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);display:flex;gap:12px;align-items:center;transition:opacity .6s;z-index:10;pointer-events:auto}
+#ui.hidden{opacity:0;pointer-events:none}
+.ctrl-btn{background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.2);color:rgba(255,255,255,.8);border-radius:20px;padding:6px 14px;font-size:13px;font-family:sans-serif;cursor:pointer;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);transition:background .2s}
+.ctrl-btn:active{background:rgba(255,255,255,.25)}
+.ctrl-btn.active{background:rgba(180,100,255,.3);border-color:rgba(180,100,255,.5)}
+#fps-display{position:fixed;top:8px;right:8px;color:rgba(255,255,255,.4);font:11px monospace;z-index:10;pointer-events:none}
+@media(prefers-reduced-motion:reduce){canvas{animation:none!important}}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="ui">
+  <button class="ctrl-btn" id="btn-speed">Speed: 1x</button>
+  <button class="ctrl-btn" id="btn-color">Classic</button>
+  <button class="ctrl-btn" id="btn-bloom" class="active">Bloom</button>
+</div>
+<div id="fps-display"></div>
+<script>
+'use strict';
+(function(){
+
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+if(reducedMotion) return;
+
+// ── Canvas Setup ──
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d', {alpha: false});
+const bloomCanvas = document.createElement('canvas');
+const bloomCtx = bloomCanvas.getContext('2d');
+
+let W, H, cx, cy, dpr;
+function resize(){
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  bloomCanvas.width = Math.ceil(W * dpr / 4);
+  bloomCanvas.height = Math.ceil(H * dpr / 4);
+  cx = W / 2;
+  cy = H / 2;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── Color Helpers ──
+function hsl(h, s, l, a){
+  return `hsla(${h % 360},${s}%,${l}%,${a})`;
+}
+function hslToRgb(h, s, l){
+  h = ((h % 360) + 360) % 360;
+  s /= 100; l /= 100;
+  const k = n => (n + h/30) % 12;
+  const a = s * Math.min(l, 1 - l);
+  const f = n => l - a * Math.max(-1, Math.min(k(n)-3, 9-k(n), 1));
+  return [f(0)*255|0, f(8)*255|0, f(4)*255|0];
+}
+
+// ── State ──
+const state = {
+  time: 0,
+  spiralAngle: 0,
+  spiralSpeed: 0.015,
+  speedMul: 1,
+  scale: 1, targetScale: 1,
+
+  // Spiral shape morphing
+  armCount: 2,
+  targetArmCount: 2,
+  waveAmp: 0,       // waviness distortion
+  targetWaveAmp: 0,
+  waveFreq: 5,
+  thickness: 1,
+  targetThickness: 1,
+  twistExtra: 0,     // extra twist from interaction
+  targetTwistExtra: 0,
+
+  // Color morphing
+  hueBase: 270,       // base hue (purple)
+  targetHue: 270,
+  hueCycle: 0,         // auto cycling offset
+  saturation: 60,
+  colorFlare: 0,       // 0..1 flare burst intensity
+  colorHeat: 0,        // accumulated interaction "heat"
+  rainbowMode: false,
+
+  // Flare / glow
+  longPress: false, longPressTime: 0,
+  flareIntensity: 0.5,
+  chargeLevel: 0,      // long press charge 0..1
+
+  // Interaction
+  bloomOn: true,
+  colorIndex: 0,
+  dragging: false,
+  lastTouchX: 0, lastTouchY: 0,
+  pinchDist: 0,
+  tapCount: 0,         // rapid tap counter
+  lastTapTime: 0,
+};
+
+const COLOR_SCHEMES = [
+  {hue: 270, sat: 60, name: 'Classic'},
+  {hue: 330, sat: 80, name: 'Pink'},
+  {hue: 150, sat: 70, name: 'Green'},
+  {hue: 220, sat: 75, name: 'Blue'},
+  {hue: 30,  sat: 90, name: 'Gold'},
+];
+
+// ── Performance ──
+let fps = 60, frameCount = 0, lastFpsTime = performance.now();
+let qualityLevel = 2;
+const fpsEl = document.getElementById('fps-display');
+
+// ── Particles (Float32Array pool) ──
+const MAX_PARTICLES = 200;
+const PFIELDS = 12; // x, y, vx, vy, life, maxLife, size, type, r, g, b, a
+const particles = new Float32Array(MAX_PARTICLES * PFIELDS);
+const particleActive = new Uint8Array(MAX_PARTICLES);
+let particleCount = 0;
+
+function spawnParticle(x, y, vx, vy, life, size, type, r, g, b){
+  if(particleCount >= MAX_PARTICLES) return;
+  for(let i = 0; i < MAX_PARTICLES; i++){
+    if(!particleActive[i]){
+      const o = i * PFIELDS;
+      particles[o]=x; particles[o+1]=y; particles[o+2]=vx; particles[o+3]=vy;
+      particles[o+4]=life; particles[o+5]=life; particles[o+6]=size;
+      particles[o+7]=type; particles[o+8]=r; particles[o+9]=g; particles[o+10]=b;
+      particles[o+11]=1;
+      particleActive[i] = 1;
+      particleCount++;
+      return;
+    }
+  }
+}
+
+function updateParticles(dt){
+  for(let i = 0; i < MAX_PARTICLES; i++){
+    if(!particleActive[i]) continue;
+    const o = i * PFIELDS;
+    particles[o] += particles[o+2] * dt;
+    particles[o+1] += particles[o+3] * dt;
+    particles[o+4] -= dt;
+    if(particles[o+4] <= 0){ particleActive[i]=0; particleCount--; }
+  }
+}
+
+function drawParticles(){
+  for(let i = 0; i < MAX_PARTICLES; i++){
+    if(!particleActive[i]) continue;
+    const o = i * PFIELDS;
+    const life = particles[o+4] / particles[o+5];
+    const alpha = life * 0.8;
+    const sz = particles[o+6] * (0.5 + life * 0.5);
+    const x = cx + particles[o], y = cy + particles[o+1];
+    if(x < -20 || x > W+20 || y < -20 || y > H+20) continue;
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = `rgb(${particles[o+8]|0},${particles[o+9]|0},${particles[o+10]|0})`;
+    ctx.beginPath();
+    ctx.arc(x, y, sz, 0, Math.PI*2);
+    ctx.fill();
+    if(particles[o+7] === 1 && qualityLevel > 0){
+      ctx.globalAlpha = alpha * 0.3;
+      ctx.beginPath();
+      ctx.arc(x, y, sz * 3, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+}
+
+function spawnDust(){
+  const angle = Math.random() * Math.PI * 2;
+  const dist = Math.random() * Math.min(W, H) * 0.45;
+  const h = state.hueBase + state.hueCycle + Math.random() * 40 - 20;
+  const [r,g,b] = hslToRgb(h, 40, 70);
+  spawnParticle(
+    Math.cos(angle)*dist, Math.sin(angle)*dist,
+    (Math.random()-0.5)*4, (Math.random()-0.5)*4 - 2,
+    4+Math.random()*4, 1+Math.random()*1.5, 0, r, g, b
+  );
+}
+
+// ── Floating Text System ──
+const MAX_TEXTS = 40;
+const texts = [];
+const MYSTICAL_CHARS = [
+  // Kanji for mystical concepts
+  '夢','幻','魂','光','闇','星','月','火','水','風','雷','氷','霊','神','鬼','龍',
+  '眠','深','渦','覚','惑','誘','瞳','心','念','呪','封','解','幽','妖',
+  // Runes
+  '\u16A0','\u16A2','\u16A6','\u16A8','\u16B1','\u16B7','\u16B9','\u16C1','\u16C7','\u16CF',
+  '\u16D2','\u16D6','\u16DA','\u16DE','\u16DF',
+  // Alchemical / astrological
+  '\u2609','\u263D','\u2640','\u2642','\u2643','\u2644','\u2645','\u2646','\u2647',
+  // Misc symbols
+  '\u2721','\u269D','\u2694','\u2698','\u26B3','\u26B4','\u26B5',
+];
+
+function spawnText(x, y, style){
+  if(texts.length >= MAX_TEXTS) texts.shift();
+  const ch = MYSTICAL_CHARS[Math.random() * MYSTICAL_CHARS.length | 0];
+  const h = state.hueBase + state.hueCycle + (Math.random()-0.5) * 60;
+  const angle = Math.atan2(y, x);
+  const baseSpeed = style === 'burst' ? 60 + Math.random()*80 : 15 + Math.random()*25;
+  const burstAngle = style === 'burst' ? Math.random()*Math.PI*2 : angle + (Math.random()-0.5)*0.5;
+  texts.push({
+    ch,
+    x, y,
+    vx: Math.cos(burstAngle) * baseSpeed,
+    vy: Math.sin(burstAngle) * baseSpeed,
+    life: 1,
+    decay: style === 'burst' ? 0.4 : 0.2,
+    size: style === 'burst' ? 16 + Math.random()*20 : 12 + Math.random()*14,
+    hue: h,
+    rotation: Math.random() * Math.PI * 2,
+    rotSpeed: (Math.random()-0.5) * 2,
+    style, // 'spiral', 'burst', 'charge'
+    glow: style === 'charge' ? 1 : 0.5,
+  });
+}
+
+function spawnSpiralText(){
+  const theta = Math.random() * 6 * Math.PI;
+  const maxR = Math.min(W,H) * 0.42 * state.scale;
+  const expansion = maxR / (6 * Math.PI);
+  const r = expansion * theta;
+  const a = theta + state.spiralAngle;
+  spawnText(Math.cos(a)*r, Math.sin(a)*r, 'spiral');
+}
+
+function spawnBurstTexts(x, y, count){
+  for(let i = 0; i < count; i++) spawnText(x - cx, y - cy, 'burst');
+}
+
+function spawnChargeText(){
+  const a = Math.random() * Math.PI * 2;
+  const r = 20 + Math.random() * 40;
+  spawnText(Math.cos(a)*r, Math.sin(a)*r, 'charge');
+}
+
+function updateTexts(dt){
+  for(let i = texts.length - 1; i >= 0; i--){
+    const t = texts[i];
+    t.x += t.vx * dt;
+    t.y += t.vy * dt;
+    t.rotation += t.rotSpeed * dt;
+    t.life -= t.decay * dt;
+    // spiral texts drift outward slowly
+    if(t.style === 'spiral'){
+      const dist = Math.sqrt(t.x*t.x + t.y*t.y);
+      if(dist > 1){
+        t.x += (t.x/dist) * 10 * dt;
+        t.y += (t.y/dist) * 10 * dt;
+      }
+    }
+    if(t.life <= 0) texts.splice(i, 1);
+  }
+}
+
+function drawTexts(){
+  for(const t of texts){
+    const alpha = Math.max(0, t.life);
+    const x = cx + t.x, y = cy + t.y;
+    if(x < -50 || x > W+50 || y < -50 || y > H+50) continue;
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(t.rotation);
+    ctx.globalAlpha = alpha * 0.9;
+    ctx.font = `${t.size | 0}px serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    // glow
+    if(qualityLevel > 0){
+      ctx.shadowColor = hsl(t.hue, 80, 70, 1);
+      ctx.shadowBlur = 12 * t.glow * alpha;
+    }
+    ctx.fillStyle = hsl(t.hue, 70, 80, alpha);
+    ctx.fillText(t.ch, 0, 0);
+    ctx.shadowBlur = 0;
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// ── Background ──
+function drawBackground(){
+  const h = state.hueBase + state.hueCycle;
+  const heat = state.colorHeat;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(W,H)*0.7);
+  g.addColorStop(0, hsl(h, 30 + heat*20, 10 + heat*3, 1));
+  g.addColorStop(1, hsl(h + 20, 20, 4, 1));
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+}
+
+// ── Magic Circle (Layer 1) ──
+const RUNES = [];
+for(let c = 0x16A0; c <= 0x16CF; c++) RUNES.push(String.fromCharCode(c));
+
+function drawMagicCircle(t){
+  const baseR = Math.min(W, H) * 0.38 * state.scale;
+  const h = state.hueBase + state.hueCycle;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(-t * 0.2);
+
+  ctx.strokeStyle = hsl(h, 50, 55, 0.12 + state.chargeLevel * 0.15);
+  ctx.lineWidth = 1 + state.chargeLevel;
+
+  for(let i = 1; i <= 4; i++){
+    const r = baseR * (0.4 + i * 0.15);
+    ctx.beginPath();
+    ctx.arc(0, 0, r, 0, Math.PI*2);
+    ctx.stroke();
+  }
+
+  ctx.globalAlpha = 0.08 + state.chargeLevel * 0.1;
+  for(let s = 0; s < 2; s++){
+    ctx.beginPath();
+    for(let i = 0; i < 3; i++){
+      const a = (i/3)*Math.PI*2 + s*Math.PI/3;
+      const px = Math.cos(a)*baseR*0.7, py = Math.sin(a)*baseR*0.7;
+      if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath();
+    ctx.stroke();
+  }
+
+  ctx.globalAlpha = 0.06;
+  for(let i = 0; i < 12; i++){
+    const a = (i/12)*Math.PI*2;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a)*baseR*0.3, Math.sin(a)*baseR*0.3);
+    ctx.lineTo(Math.cos(a)*baseR*0.95, Math.sin(a)*baseR*0.95);
+    ctx.stroke();
+  }
+
+  // rune ring - brightness reacts to charge
+  const runeAlpha = 0.15 + state.chargeLevel * 0.4;
+  ctx.globalAlpha = runeAlpha;
+  ctx.fillStyle = hsl(h, 60, 75, 1);
+  ctx.font = `${Math.max(10, baseR * 0.07)}px serif`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const runeR = baseR * 0.85;
+  const runeCount = Math.min(24, RUNES.length);
+  for(let i = 0; i < runeCount; i++){
+    const a = (i/runeCount)*Math.PI*2;
+    ctx.save();
+    ctx.translate(Math.cos(a)*runeR, Math.sin(a)*runeR);
+    ctx.rotate(a + Math.PI/2);
+    ctx.fillText(RUNES[i], 0, 0);
+    ctx.restore();
+  }
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ── Spiral (Layer 3) — shape + color morphing ──
+function drawSpiral(t){
+  const scheme = COLOR_SCHEMES[state.colorIndex];
+  const maxR = Math.min(W, H) * 0.42 * state.scale;
+  const arms = Math.round(state.armCount);
+  const expansion = maxR / (6 * Math.PI);
+  const pulsate = 1 + Math.sin(t * 2) * 0.03;
+  const wave = state.waveAmp;
+  const wFreq = state.waveFreq;
+  const tw = state.twistExtra;
+  const thick = state.thickness;
+  const heat = state.colorHeat;
+  const h = state.hueBase + state.hueCycle;
+  const flare = state.colorFlare;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(state.spiralAngle);
+
+  const steps = qualityLevel > 1 ? 400 : 200;
+  const maxTheta = 6 * Math.PI;
+
+  for(let arm = 0; arm < arms; arm++){
+    const offset = (arm / arms) * Math.PI * 2;
+    // Color: alternate arms, shift hue with interaction
+    const armHue = h + arm * (180 / arms) + flare * 120;
+    const armSat = Math.min(100, scheme.sat + heat * 30 + flare * 40);
+    const armLit = arm === 0 ? 85 - heat * 10 : 15 + heat * 15;
+
+    if(state.rainbowMode){
+      // During rainbow mode, use gradient stroke
+      ctx.strokeStyle = hsl(armHue + t * 60, 90, 65, 1);
+    } else {
+      ctx.strokeStyle = hsl(armHue, armSat, armLit, 1);
+    }
+    ctx.lineWidth = Math.max(3, maxR * 0.04 * thick);
+    ctx.lineCap = 'round';
+
+    if(qualityLevel > 0){
+      ctx.shadowColor = hsl(armHue, 80, 60, 1);
+      ctx.shadowBlur = 15 + Math.sin(t * 3) * 5 + flare * 20;
+    }
+
+    ctx.beginPath();
+    for(let i = 0; i <= steps; i++){
+      const frac = i / steps;
+      const theta = frac * maxTheta;
+      // Waviness distortion
+      const waveOffset = wave * Math.sin(theta * wFreq + t * 3) * expansion * 0.3;
+      const r = (expansion * theta + waveOffset) * pulsate;
+      const a = theta + offset + tw * Math.sin(theta * 0.5 + t);
+      const px = Math.cos(a) * r;
+      const py = Math.sin(a) * r;
+      if(i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+
+      // Rainbow spiral: hue shifts along length
+      if(state.rainbowMode && i % 20 === 0 && i > 0){
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.strokeStyle = hsl(armHue + frac * 360 + t * 60, 90, 65, 1);
+      }
+    }
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+
+    // Trail particles
+    if(qualityLevel > 0 && Math.random() < 0.3){
+      const theta = Math.random() * maxTheta;
+      const wOff = wave * Math.sin(theta * wFreq + t * 3) * expansion * 0.3;
+      const r = (expansion * theta + wOff) * pulsate;
+      const a = theta + offset + state.spiralAngle + tw * Math.sin(theta * 0.5 + t);
+      const px = Math.cos(a)*r, py = Math.sin(a)*r;
+      const ph = armHue + Math.random()*40;
+      const [pr,pg,pb] = hslToRgb(ph, 70, 70);
+      spawnParticle(px, py, (Math.random()-0.5)*8, (Math.random()-0.5)*8, 1+Math.random(), 1.5, 2, pr, pg, pb);
+    }
+  }
+
+  ctx.restore();
+}
+
+// ── Lens Flare (Layer 5) ──
+function drawLensFlare(t){
+  const h = state.hueBase + state.hueCycle;
+  const intensity = state.flareIntensity * (0.8 + Math.sin(t * 1.5) * 0.2);
+  const baseR = Math.min(W, H) * 0.08 * state.scale;
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  const g1 = ctx.createRadialGradient(cx, cy, 0, cx, cy, baseR * 2);
+  g1.addColorStop(0, hsl(h, 30, 100, 0.6 * intensity));
+  g1.addColorStop(0.2, hsl(h, 60, 80, 0.3 * intensity));
+  g1.addColorStop(0.5, hsl(h, 70, 50, 0.1 * intensity));
+  g1.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(cx - baseR*2, cy - baseR*2, baseR*4, baseR*4);
+
+  // Cross spikes
+  ctx.globalAlpha = 0.3 * intensity;
+  ctx.strokeStyle = hsl(h, 60, 75, 1);
+  ctx.lineWidth = 1.5;
+  for(let i = 0; i < 4; i++){
+    const a = (i/4)*Math.PI + t*0.3;
+    const len = baseR * 4 * (0.8 + Math.sin(t*2+i)*0.2);
+    ctx.beginPath();
+    ctx.moveTo(cx - Math.cos(a)*len, cy - Math.sin(a)*len);
+    ctx.lineTo(cx + Math.cos(a)*len, cy + Math.sin(a)*len);
+    ctx.stroke();
+  }
+
+  // Ghost orbs
+  ctx.globalAlpha = 0.15 * intensity;
+  for(let i = 1; i <= 3; i++){
+    const dist = baseR * (2 + i*1.5);
+    const a = t*0.5 + i*1.2;
+    const gx = cx + Math.cos(a)*dist*0.3;
+    const gy = cy + Math.sin(a)*dist*0.3;
+    const gr = baseR * (0.3 + i*0.15);
+    const gg = ctx.createRadialGradient(gx, gy, 0, gx, gy, gr);
+    gg.addColorStop(0, hsl(h + i*30, 60, 70, 0.4 * intensity));
+    gg.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gg;
+    ctx.beginPath();
+    ctx.arc(gx, gy, gr, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+// ── Color Flare Burst overlay ──
+function drawColorFlare(t){
+  if(state.colorFlare < 0.01) return;
+  const h = state.hueBase + state.hueCycle + t * 100;
+  const r = Math.min(W, H) * 0.5 * state.colorFlare;
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = state.colorFlare * 0.3;
+  const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, r);
+  g.addColorStop(0, hsl(h, 90, 80, 1));
+  g.addColorStop(0.4, hsl(h + 40, 80, 50, 0.5));
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  ctx.restore();
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+// ── Charge ring (long press visual) ──
+function drawChargeRing(t){
+  if(state.chargeLevel < 0.01) return;
+  const r = 40 + state.chargeLevel * 30;
+  const h = state.hueBase + state.hueCycle + t * 50;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.globalAlpha = state.chargeLevel * 0.6;
+  ctx.strokeStyle = hsl(h, 90, 75, 1);
+  ctx.lineWidth = 2 + state.chargeLevel * 3;
+  if(qualityLevel > 0){
+    ctx.shadowColor = hsl(h, 90, 70, 1);
+    ctx.shadowBlur = 20 * state.chargeLevel;
+  }
+  // charging arc
+  ctx.beginPath();
+  ctx.arc(0, 0, r, -Math.PI/2, -Math.PI/2 + state.chargeLevel * Math.PI * 2);
+  ctx.stroke();
+  // inner pulse
+  ctx.globalAlpha = state.chargeLevel * 0.2;
+  const g = ctx.createRadialGradient(0, 0, 0, 0, 0, r);
+  g.addColorStop(0, hsl(h, 80, 80, 0.6));
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(0, 0, r, 0, Math.PI*2);
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  ctx.restore();
+  ctx.globalAlpha = 1;
+}
+
+// ── Bloom ──
+function drawBloom(){
+  if(!state.bloomOn || qualityLevel === 0) return;
+  bloomCtx.clearRect(0, 0, bloomCanvas.width, bloomCanvas.height);
+  bloomCtx.drawImage(canvas, 0, 0, bloomCanvas.width, bloomCanvas.height);
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.globalAlpha = 0.15;
+  ctx.filter = 'blur(8px)';
+  ctx.drawImage(bloomCanvas, 0, 0, W, H);
+  ctx.filter = 'none';
+  ctx.restore();
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+// ── Touch / Mouse ──
+let uiTimeout = null;
+const uiEl = document.getElementById('ui');
+let longPressTimer = null;
+
+function showUI(){
+  uiEl.classList.remove('hidden');
+  clearTimeout(uiTimeout);
+  uiTimeout = setTimeout(()=> uiEl.classList.add('hidden'), 5000);
+}
+showUI();
+
+function getTouchDist(touches){
+  if(touches.length<2)return 0;
+  const dx=touches[0].clientX-touches[1].clientX;
+  const dy=touches[0].clientY-touches[1].clientY;
+  return Math.sqrt(dx*dx+dy*dy);
+}
+
+function spawnSpark(x, y, count){
+  const h = state.hueBase + state.hueCycle;
+  const [r,g,b] = hslToRgb(h, 80, 70);
+  for(let i=0;i<count;i++){
+    const a = Math.random()*Math.PI*2;
+    const spd = 40 + Math.random()*100;
+    spawnParticle(x-cx, y-cy, Math.cos(a)*spd, Math.sin(a)*spd, 0.6+Math.random()*0.8, 2+Math.random()*2, 1, r+Math.random()*55, g+Math.random()*55, b+Math.random()*55);
+  }
+}
+
+// Tap: shape burst + color flare + text explosion
+function onTap(x, y){
+  state.colorFlare = Math.min(1, state.colorFlare + 0.5);
+  // Morph spiral shape briefly
+  state.targetWaveAmp = Math.min(1.5, state.waveAmp + 0.3);
+  state.targetThickness = Math.min(2.5, state.thickness + 0.3);
+  // Cycle hue on tap
+  state.targetHue += 30;
+  // Spark explosion
+  spawnSpark(x, y, 15);
+  // Text burst
+  spawnBurstTexts(x, y, 5);
+  // Rapid tap detection
+  const now = performance.now();
+  if(now - state.lastTapTime < 400){
+    state.tapCount++;
+    if(state.tapCount >= 3){
+      // Triple tap: rainbow mode toggle
+      state.rainbowMode = !state.rainbowMode;
+      state.targetArmCount = state.rainbowMode ? 5 : 2;
+      state.colorFlare = 1;
+      spawnBurstTexts(x, y, 10);
+      state.tapCount = 0;
+    }
+  } else {
+    state.tapCount = 1;
+  }
+  state.lastTapTime = now;
+}
+
+// Drag: morph shape & color
+function onDrag(dx, dy){
+  // Horizontal drag → hue shift (color morphing)
+  state.targetHue += dx * 0.8;
+  // Vertical drag → waviness
+  state.targetWaveAmp = Math.max(0, Math.min(2, state.targetWaveAmp + dy * 0.005));
+  // Speed change from horizontal velocity
+  if(Math.abs(dx) > 3){
+    state.speedMul = Math.max(0.2, Math.min(3, state.speedMul + dx * 0.002));
+  }
+  // Add twist from drag
+  state.targetTwistExtra += dx * 0.001;
+  // Heat builds up
+  state.colorHeat = Math.min(1, state.colorHeat + (Math.abs(dx)+Math.abs(dy)) * 0.002);
+}
+
+// Long press: charge + intensify
+function onLongPressHold(dt){
+  state.chargeLevel = Math.min(1, state.chargeLevel + dt * 0.4);
+  state.flareIntensity = Math.min(2.5, 0.5 + state.chargeLevel * 2);
+  state.targetThickness = 1 + state.chargeLevel * 1.5;
+  // Spawn charge texts periodically
+  if(Math.random() < dt * 3) spawnChargeText();
+  // Arms increase with charge
+  state.targetArmCount = 2 + Math.floor(state.chargeLevel * 4);
+}
+
+function onLongPressRelease(){
+  if(state.chargeLevel > 0.5){
+    // Release burst!
+    state.colorFlare = 1;
+    state.targetWaveAmp = state.chargeLevel;
+    spawnBurstTexts(cx, cy, 8 + (state.chargeLevel * 12 | 0));
+    spawnSpark(cx, cy, 20);
+    // Spawn spiral texts
+    for(let i = 0; i < 6; i++) spawnSpiralText();
+  }
+  state.chargeLevel = 0;
+  state.targetArmCount = state.rainbowMode ? 5 : 2;
+  state.targetThickness = 1;
+}
+
+// Touch events
+canvas.addEventListener('touchstart', e=>{
+  e.preventDefault(); showUI();
+  const t = e.touches;
+  if(t.length === 1){
+    state.dragging = true;
+    state.lastTouchX = t[0].clientX;
+    state.lastTouchY = t[0].clientY;
+    longPressTimer = setTimeout(()=>{ state.longPress = true; }, 400);
+    onTap(t[0].clientX, t[0].clientY);
+  }
+  if(t.length === 2){
+    state.pinchDist = getTouchDist(t);
+    clearTimeout(longPressTimer);
+    state.longPress = false;
+  }
+}, {passive:false});
+
+canvas.addEventListener('touchmove', e=>{
+  e.preventDefault();
+  const t = e.touches;
+  if(t.length === 1 && state.dragging){
+    const dx = t[0].clientX - state.lastTouchX;
+    const dy = t[0].clientY - state.lastTouchY;
+    state.lastTouchX = t[0].clientX;
+    state.lastTouchY = t[0].clientY;
+    onDrag(dx, dy);
+    // Trail particles along finger
+    spawnSpark(t[0].clientX, t[0].clientY, 2);
+    clearTimeout(longPressTimer);
+    state.longPress = false;
+  }
+  if(t.length === 2){
+    const d = getTouchDist(t);
+    if(state.pinchDist > 0){
+      state.targetScale = Math.max(0.3, Math.min(3, state.targetScale * (d / state.pinchDist)));
+    }
+    state.pinchDist = d;
+  }
+}, {passive:false});
+
+canvas.addEventListener('touchend', e=>{
+  e.preventDefault();
+  state.dragging = false;
+  clearTimeout(longPressTimer);
+  if(state.longPress) onLongPressRelease();
+  state.longPress = false;
+}, {passive:false});
+
+// Mouse fallback
+let mouseDown = false;
+canvas.addEventListener('mousedown', e=>{
+  mouseDown = true;
+  state.lastTouchX = e.clientX;
+  state.lastTouchY = e.clientY;
+  showUI();
+  onTap(e.clientX, e.clientY);
+  longPressTimer = setTimeout(()=>{state.longPress=true;}, 400);
+});
+canvas.addEventListener('mousemove', e=>{
+  if(!mouseDown) return;
+  const dx = e.clientX - state.lastTouchX;
+  const dy = e.clientY - state.lastTouchY;
+  state.lastTouchX = e.clientX;
+  state.lastTouchY = e.clientY;
+  onDrag(dx, dy);
+  spawnSpark(e.clientX, e.clientY, 1);
+  clearTimeout(longPressTimer);
+  state.longPress = false;
+});
+canvas.addEventListener('mouseup', ()=>{
+  mouseDown = false;
+  clearTimeout(longPressTimer);
+  if(state.longPress) onLongPressRelease();
+  state.longPress = false;
+});
+canvas.addEventListener('wheel', e=>{
+  e.preventDefault();
+  state.targetScale = Math.max(0.3, Math.min(3, state.targetScale - e.deltaY * 0.001));
+},{passive:false});
+
+// ── UI Controls ──
+const btnSpeed = document.getElementById('btn-speed');
+const btnColor = document.getElementById('btn-color');
+const btnBloom = document.getElementById('btn-bloom');
+
+const speeds = [0.5, 1, 1.5, 2];
+let speedIdx = 1;
+btnSpeed.addEventListener('click', e=>{
+  e.stopPropagation();
+  speedIdx = (speedIdx + 1) % speeds.length;
+  state.speedMul = speeds[speedIdx];
+  btnSpeed.textContent = `Speed: ${speeds[speedIdx]}x`;
+  showUI();
+});
+
+btnColor.addEventListener('click', e=>{
+  e.stopPropagation();
+  state.colorIndex = (state.colorIndex + 1) % COLOR_SCHEMES.length;
+  state.targetHue = COLOR_SCHEMES[state.colorIndex].hue;
+  btnColor.textContent = COLOR_SCHEMES[state.colorIndex].name;
+  state.colorFlare = 0.6;
+  showUI();
+});
+
+btnBloom.classList.add('active');
+btnBloom.addEventListener('click', e=>{
+  e.stopPropagation();
+  state.bloomOn = !state.bloomOn;
+  btnBloom.classList.toggle('active', state.bloomOn);
+  showUI();
+});
+
+// ── Visibility ──
+document.addEventListener('visibilitychange', ()=>{
+  if(document.hidden) cancelAnimationFrame(rafId);
+  else { lastTime = performance.now(); rafId = requestAnimationFrame(loop); }
+});
+
+// ── Main Loop ──
+let lastTime = performance.now();
+let rafId;
+let dustTimer = 0;
+let textSpawnTimer = 0;
+
+function loop(now){
+  rafId = requestAnimationFrame(loop);
+
+  const rawDt = (now - lastTime) / 1000;
+  const dt = Math.min(rawDt, 0.05);
+  lastTime = now;
+  state.time += dt;
+  const t = state.time;
+
+  // FPS
+  frameCount++;
+  if(now - lastFpsTime >= 1000){
+    fps = frameCount; frameCount = 0; lastFpsTime = now;
+    fpsEl.textContent = `${fps} fps`;
+    if(fps < 40) qualityLevel = Math.max(0, qualityLevel - 1);
+    else if(fps > 55 && qualityLevel < 2) qualityLevel++;
+  }
+
+  // ── Update state with lerp ──
+  state.spiralAngle += state.spiralSpeed * state.speedMul * dt * 60;
+  state.scale += (state.targetScale - state.scale) * 0.08;
+
+  // Spiral morphing lerp
+  state.armCount += (state.targetArmCount - state.armCount) * 0.05;
+  state.waveAmp += (state.targetWaveAmp - state.waveAmp) * 0.06;
+  state.thickness += (state.targetThickness - state.thickness) * 0.06;
+  state.twistExtra += (state.targetTwistExtra - state.twistExtra) * 0.04;
+
+  // Color lerp
+  let hueDiff = state.targetHue - state.hueBase;
+  // Shortest path around the hue wheel
+  if(hueDiff > 180) hueDiff -= 360;
+  if(hueDiff < -180) hueDiff += 360;
+  state.hueBase += hueDiff * 0.04;
+  state.hueCycle += dt * 5; // slow auto-cycle
+
+  // Flare decay
+  state.colorFlare *= 0.95;
+  if(state.colorFlare < 0.005) state.colorFlare = 0;
+
+  // Heat decay
+  state.colorHeat *= 0.992;
+
+  // Wave & twist decay toward baseline
+  state.targetWaveAmp *= 0.995;
+  state.targetTwistExtra *= 0.99;
+  if(!state.longPress && state.targetThickness > 1) state.targetThickness += (1 - state.targetThickness) * 0.01;
+
+  // Long press handling
+  if(state.longPress){
+    onLongPressHold(dt);
+  } else {
+    state.flareIntensity += (0.5 - state.flareIntensity) * 0.05;
+    state.chargeLevel *= 0.95;
+  }
+
+  // Dust
+  dustTimer += dt;
+  if(dustTimer > 0.15 && particleCount < (qualityLevel > 0 ? 150 : 50)){
+    spawnDust(); dustTimer = 0;
+  }
+
+  // Auto spiral text spawn
+  textSpawnTimer += dt;
+  if(textSpawnTimer > 2.5 && texts.length < 15){
+    spawnSpiralText();
+    textSpawnTimer = 0;
+  }
+
+  updateParticles(dt);
+  updateTexts(dt);
+
+  // ── Draw layers ──
+  drawBackground();         // 0
+  drawMagicCircle(t);       // 1
+  drawSpiral(t);            // 3
+  drawParticles();          // 2+4+6
+  drawTexts();              // floating text layer
+  drawLensFlare(t);         // 5
+  drawColorFlare(t);        // color burst overlay
+  drawChargeRing(t);        // charge indicator
+  drawBloom();              // 7
+}
+
+rafId = requestAnimationFrame(loop);
+
+})();
+</script>
+</body>
+</html>
